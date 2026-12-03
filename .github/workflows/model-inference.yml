@@ -1,0 +1,57 @@
+name: Real model inference CPU
+on:
+  push:
+    paths:
+      - '.github/workflows/model-inference.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CUDA_VISIBLE_DEVICES: ''
+      OMP_NUM_THREADS: '4'
+      GIT_LFS_SKIP_SMUDGE: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Resource baseline
+        run: |
+          mkdir -p evidence
+          (nproc; free -h; df -h .) | tee evidence/resources.txt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install matched CPU torch stack
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg libsndfile1 espeak-ng
+          pip install --no-cache-dir 'torch==2.7.1' 'torchaudio==2.7.1' 'torchvision==0.22.1' --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir 'audio-separator[cpu]'
+          python -c "import torch, torchvision; print(torch.__version__, torchvision.__version__); assert not torch.cuda.is_available()"
+      - name: Separate synthetic voice and tone
+        run: |
+          espeak-ng -w voice.wav 'An original spoken voice with a test background tone.'
+          ffmpeg -hide_banner -loglevel error -i voice.wav -f lavfi -i 'sine=frequency=440:duration=5' -filter_complex 'amix=inputs=2:duration=longest' -ac 2 -ar 44100 evidence/input.wav
+          /usr/bin/time -v audio-separator evidence/input.wav --model_filename UVR_MDXNET_KARA_2.onnx --output_dir evidence --output_format WAV 2>&1 | tee evidence/metrics.txt
+          python - <<'PY'
+          import glob,soundfile as sf,numpy as np
+          files=[x for x in glob.glob('evidence/*.wav') if not x.endswith('/input.wav')]
+          assert len(files)>=2,files
+          for f in files:
+              a,s=sf.read(f)
+              assert len(a)>0 and np.isfinite(a).all() and np.max(np.abs(a))>0.00001
+              print(f,len(a)/s)
+          PY
+      - name: Final resource snapshot
+        if: always()
+        run: (free -h; df -h .) | tee evidence/resources-final.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: inference-evidence
+          path: evidence/
+          retention-days: 3
