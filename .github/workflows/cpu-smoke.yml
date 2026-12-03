@@ -1,0 +1,59 @@
+name: CPU integration smoke
+on:
+  push:
+    paths:
+      - '.github/workflows/cpu-smoke.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CUDA_VISIBLE_DEVICES: ''
+      OMP_NUM_THREADS: '4'
+      GIT_LFS_SKIP_SMUDGE: '1'
+    steps:
+      - name: Runner resources
+        run: |
+          mkdir -p evidence
+          (nproc; free -h; df -h .) | tee evidence/resources.txt
+      - name: Checkout upstream source only
+        run: |
+          set -euo pipefail
+          mkdir -p upstream
+          git clone --depth 1 --no-tags https://github.com/nomadkaraoke/python-audio-separator.git upstream/0
+          git -C upstream/0 rev-parse HEAD | tee -a evidence/commits.txt
+          du -sh upstream/0 | tee -a evidence/source-size.txt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install CPU separator
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg libsndfile1
+          python -m pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --no-cache-dir 'audio-separator[cpu]'
+      - name: Actual separator inference on synthetic input
+        run: |
+          ffmpeg -hide_banner -loglevel error -f lavfi -i 'sine=frequency=440:duration=5' -f lavfi -i 'sine=frequency=660:duration=5' -filter_complex amix=inputs=2 -ac 2 -ar 44100 input.wav
+          /usr/bin/time -v audio-separator input.wav --model_filename UVR_MDXNET_KARA_2.onnx --output_dir evidence --output_format WAV
+          python - <<'PY'
+          import glob,soundfile as sf,numpy as np
+          files=glob.glob('evidence/*.wav')
+          assert len(files)>=2,files
+          for f in files:
+              a,s=sf.read(f)
+              assert len(a)>0 and np.isfinite(a).all()
+              print(f,len(a)/s)
+          PY
+      - name: Final resource snapshot
+        if: always()
+        run: (free -h; df -h .) | tee evidence/resources-final.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cpu-evidence
+          path: evidence/
+          retention-days: 3
